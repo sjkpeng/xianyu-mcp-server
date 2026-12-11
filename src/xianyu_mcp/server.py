@@ -10,6 +10,12 @@ from loguru import logger
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
+from .cookie_store import (
+    COOKIE_KEY,
+    read_env_values,
+    resolve_env_path,
+    write_env_cookie,
+)
 from .first_run_setup import FirstRunSetup
 from .qr_login.manager import QRLoginManager
 from .qr_login.utils import dump_json
@@ -71,17 +77,60 @@ def _configure_logging(repo_root: Path) -> None:
 
 
 _REPO_ROOT = _resolve_repo_root()
-load_dotenv(_REPO_ROOT / ".env")
+
+
+def _env_path() -> Path:
+    """当前生效的 `.env` 路径（XIANYU_ENV_PATH -> 仓库根 .env -> ~/.xianyu/.env）。"""
+    return resolve_env_path(_REPO_ROOT)
+
+
+_ENV_PATH = _env_path()
+load_dotenv(_ENV_PATH)
 _configure_logging(_REPO_ROOT)
-logger.info("xianyu_mcp repo_root={}", str(_REPO_ROOT))
+logger.info("xianyu_mcp repo_root={} env_path={}", str(_REPO_ROOT), str(_ENV_PATH))
+
+# 记录 `.env` 中各键最近一次同步到 os.environ 的值，用于识别“由 .env 写入的值”，
+# 从而在 .env 更新后刷新 os.environ，而不是一直保留旧值。
+_ENV_SYNCED: dict[str, str | None] = {}
+_ENV_SYNC_KEYS = (COOKIE_KEY, "XIANYU_COOKIE_FILE")
+
+
+def _sync_env_file(env_path: Path) -> dict[str, str]:
+    values = read_env_values(env_path)
+    for key in _ENV_SYNC_KEYS:
+        file_value = values.get(key)
+        if key not in _ENV_SYNCED:
+            # 首次观察：进程环境里完全没有该键（不是显式设为空）时，采用 .env 的值。
+            if file_value is not None and key not in os.environ:
+                os.environ[key] = file_value
+        else:
+            previous = _ENV_SYNCED[key]
+            if file_value == previous:
+                continue
+            current = os.environ.get(key)
+            # 只有当前值仍是上一次从 .env 同步过来的值时，才跟随 .env 更新；
+            # 运行期间被外部改写的环境变量保持不变。
+            if previous is not None and current == previous:
+                if file_value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = file_value
+            elif previous is None and not (current or "").strip() and file_value is not None:
+                os.environ[key] = file_value
+        _ENV_SYNCED[key] = file_value
+    return values
+
+
+_sync_env_file(_ENV_PATH)
 
 
 def _load_cookie_str() -> str:
     # Re-read .env on every tool invocation so a long-lived MCP process can
     # pick up newly updated credentials without requiring a manual restart.
-    load_dotenv(_REPO_ROOT / ".env", override=False)
+    env_path = _env_path()
+    _sync_env_file(env_path)
 
-    cookie_str = os.environ.get("XIANYU_COOKIE", "").strip()
+    cookie_str = os.environ.get(COOKIE_KEY, "").strip()
     if cookie_str:
         return cookie_str
 
@@ -114,6 +163,7 @@ def _get_tools() -> XianYuApiTools:
     cookie_str = _load_cookie_str()
     if _tools is None or _tools.cookie_str != cookie_str:
         _tools = XianYuApiTools(cookie_str=cookie_str)
+    _tools.env_path = _env_path()
     return _tools
 
 
@@ -421,7 +471,7 @@ def qr_login_cookie(session_id: str) -> str:
 
 
 @mcp.tool()
-def qr_login_save_env(session_id: str, env_path: str = ".env") -> str:
+def qr_login_save_env(session_id: str, env_path: str = "") -> str:
     """将扫码登录成功后的 Cookie 写入指定 env 文件（显式调用才会写入）。"""
     cookie_info = _get_qr_login().get_cookie(session_id)
     if cookie_info.get("success") is not True:
@@ -444,9 +494,12 @@ def qr_login_save_env(session_id: str, env_path: str = ".env") -> str:
             }
         )
 
-    target = Path(env_path).expanduser()
-    if not target.is_absolute():
-        target = (_REPO_ROOT / target).resolve()
+    if env_path and env_path.strip():
+        target = Path(env_path.strip()).expanduser()
+        if not target.is_absolute():
+            target = (_REPO_ROOT / target).resolve()
+    else:
+        target = _env_path()
 
     logger.info(
         "qr_login_save_env writing session_id={} env_path={} cookie_len={} has_mtop_token={} has_x5sec={}",
@@ -457,25 +510,8 @@ def qr_login_save_env(session_id: str, env_path: str = ".env") -> str:
         "x5sec=" in cookie_str,
     )
 
-    lines: list[str] = []
-    if target.exists():
-        raw = target.read_text(encoding="utf-8")
-        lines = raw.splitlines()
-
-    value = f'XIANYU_COOKIE="{cookie_str}"'
-    updated = False
-    out_lines: list[str] = []
-    for line in lines:
-        if line.startswith("XIANYU_COOKIE="):
-            out_lines.append(value)
-            updated = True
-        else:
-            out_lines.append(line)
-    if not updated:
-        out_lines.append(value)
-
     try:
-        target.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        write_env_cookie(target, cookie_str)
     except Exception as e:
         logger.exception(
             "qr_login_save_env write_failed session_id={} env_path={} error={}",
@@ -493,6 +529,10 @@ def qr_login_save_env(session_id: str, env_path: str = ".env") -> str:
                 "error": type(e).__name__,
             }
         )
+    if target.resolve() == _env_path().resolve():
+        # 让当前进程立即使用新 Cookie（即便进程环境里原本有旧值）。
+        os.environ[COOKIE_KEY] = cookie_str
+        _ENV_SYNCED[COOKIE_KEY] = cookie_str
     return dump_json(
         {
             "success": True,

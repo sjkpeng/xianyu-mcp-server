@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
+import threading
 import json
 import sys
 import tempfile
@@ -10,8 +12,17 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from loguru import logger
 import websockets
 
+from ..cookie_store import (
+    extract_response_cookies,
+    format_cookie_str,
+    merge_cookies,
+    parse_cookie_str,
+    persist_cookie_updates,
+    resolve_env_path,
+)
 from ..guardrails import RequestGuardrails
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -79,6 +90,77 @@ def _session_cookies_str(session: requests.Session) -> str:
     return "; ".join(f"{key}={value}" for key, value in cookies.items())
 
 
+# mtop 短期令牌（_m_h5_tk）过期/为空时服务端返回的标识。
+# 注意阿里官方拼写错误 EXOIRED 是线上真实返回值。
+_TOKEN_EXPIRED_MARKERS = (
+    "FAIL_SYS_TOKEN_EXOIRED",
+    "FAIL_SYS_TOKEN_EXPIRED",
+    "FAIL_SYS_TOKEN_EMPTY",
+    "TOKEN_EXOIRED",
+    "TOKEN_EXPIRED",
+    "TOKEN_EMPTY",
+    "令牌过期",
+    "令牌为空",
+)
+
+_MTOP_TOKEN_KEYS = ("_m_h5_tk", "_m_h5_tk_enc")
+
+
+def is_token_expired_ret(ret: Any) -> bool:
+    """判断 mtop 返回的 ret 是否表示 _m_h5_tk 过期或为空。"""
+    if isinstance(ret, str):
+        items = [ret]
+    elif isinstance(ret, (list, tuple)):
+        items = [str(x) for x in ret]
+    else:
+        return False
+    for item in items:
+        upper = item.upper()
+        if any(marker in upper or marker in item for marker in _TOKEN_EXPIRED_MARKERS):
+            return True
+    return False
+
+
+def _response_ret(response: Any) -> Any:
+    try:
+        payload = response.json()
+    except Exception:
+        return None
+    if isinstance(payload, dict):
+        return payload.get("ret")
+    return None
+
+
+def _set_session_cookie(session: requests.Session, name: str, value: str) -> None:
+    """设置会话 Cookie，并清掉同名的其它域副本，避免签名时取到旧值。"""
+    jar = session.cookies
+    for cookie in list(jar):
+        if cookie.name == name:
+            try:
+                jar.clear(cookie.domain, cookie.path, cookie.name)
+            except KeyError:
+                pass
+    jar.set(name, value)
+
+
+def _get_session_cookie(session: requests.Session, name: str) -> str:
+    getter = getattr(session, "get_cookie_value", None)
+    if callable(getter):
+        try:
+            return getter(name) or ""
+        except Exception:
+            pass
+    matches = [c for c in session.cookies if c.name == name and c.value]
+    if not matches:
+        return ""
+
+    def score(cookie):
+        domain = cookie.domain or ""
+        return (2 if "goofish.com" in domain else 1 if domain else 0, len(cookie.path or ""), len(domain))
+
+    return max(matches, key=score).value
+
+
 def _ws_connect(url: str, headers: dict[str, str]):
     kwargs: dict[str, Any] = {}
     parameters = inspect.signature(websockets.connect).parameters
@@ -102,6 +184,10 @@ class XianYuApiTools:
         self._user_api = None
         self._live = None
         self._guardrails = RequestGuardrails()
+        # 凭证回写的 .env 路径；None 表示按 XIANYU_ENV_PATH / 仓库根 .env / ~/.xianyu/.env 解析。
+        self.env_path: Path | None = None
+        self._cookie_lock = threading.RLock()
+        self._bootstrap_token_url = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/"
 
     def _require_cookie(self) -> None:
         if not self.cookie_str:
@@ -114,7 +200,7 @@ class XianYuApiTools:
             return cookies
 
         t = str(int(time.time() * 1000))
-        url = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/"
+        url = self._bootstrap_token_url
         params = {
             "jsv": "2.7.2",
             "appKey": "34839810",
@@ -157,7 +243,11 @@ class XianYuApiTools:
                 timeout=30,
             )
             resp.raise_for_status()
-            for k, v in resp.cookies.items():
+            updates = extract_response_cookies(resp)
+            if updates:
+                # 先回写（此时 cookies 里还没有新令牌），再合并到内存字典。
+                self._persist_updates(updates, fallback=dict(cookies))
+            for k, v in updates.items():
                 cookies[k] = v
         except requests.RequestException:
             return cookies
@@ -174,6 +264,10 @@ class XianYuApiTools:
                 raise ValueError("Cookie 中缺少 unb 字段，无法生成 device_id。")
             device_id = modules["generate_device_id"](cookies["unb"])
             self._client = modules["XianyuClient"](cookies, device_id)
+            self._install_cookie_hooks(self._client)
+            merged = format_cookie_str(cookies)
+            if parse_cookie_str(merged) != parse_cookie_str(self.cookie_str):
+                self.cookie_str = merged
             self._auth_api = modules["AuthApi"](self._client)
             self._item_api = modules["ItemApi"](self._client)
             self._media_api = modules["MediaApi"](self._client)
@@ -181,6 +275,140 @@ class XianYuApiTools:
                 self._search_api = modules["SearchApi"](self._client)
             if modules.get("UserApi"):
                 self._user_api = modules["UserApi"](self._client)
+
+
+    # ------------------------------------------------------------------
+    # Cookie 自动续期与回写
+    # ------------------------------------------------------------------
+    def _resolve_env_path(self) -> Path:
+        if self.env_path is not None:
+            return Path(self.env_path)
+        return resolve_env_path(_REPO_ROOT)
+
+    def _persist_updates(self, updates: dict[str, str], *, fallback: dict[str, str] | None = None) -> list[str]:
+        """把服务端下发的新 Cookie 合并进内存与 os.environ，并原子回写 .env。"""
+        if not updates:
+            return []
+        with self._cookie_lock:
+            base = parse_cookie_str(self.cookie_str)
+            if fallback:
+                for k, v in fallback.items():
+                    base.setdefault(k, v)
+            merged, changed = merge_cookies(base, updates)
+            if not changed:
+                return []
+            merged_str = format_cookie_str(merged)
+            self.cookie_str = merged_str
+            os.environ["XIANYU_COOKIE"] = merged_str
+            env_path = self._resolve_env_path()
+            persisted = True
+            try:
+                persist_cookie_updates(env_path, updates, fallback_cookie_str=merged_str)
+            except Exception as e:
+                persisted = False
+                logger.warning(
+                    "cookie_store persist_failed env_path={} error={}",
+                    str(env_path),
+                    type(e).__name__,
+                )
+            logger.info(
+                "cookie_store refreshed env_path={} updated_keys={} persisted={}",
+                str(env_path),
+                ",".join(changed),
+                persisted,
+            )
+            return changed
+
+    def _absorb_response_cookies(self, client: Any, response: Any) -> dict[str, str]:
+        updates = extract_response_cookies(response)
+        if not updates:
+            return {}
+        session = client.session
+        jar_values: dict[str, set[str]] = {}
+        for cookie in session.cookies:
+            jar_values.setdefault(cookie.name, set()).add(cookie.value or "")
+        changed_in_session = False
+        for key, value in updates.items():
+            # 同名 Cookie 可能同时存在于不同域；只要有任何一份不是新值就统一重写，
+            # 否则旧的无域副本仍会被发送出去。
+            if jar_values.get(key) != {value}:
+                _set_session_cookie(session, key, value)
+                changed_in_session = True
+        if changed_in_session or any(
+            parse_cookie_str(self.cookie_str).get(k) != v for k, v in updates.items()
+        ):
+            self._persist_updates(updates)
+        return updates
+
+    def _bootstrap_mtop_token(self, client: Any) -> bool:
+        """用 cookie2 重新领取 _m_h5_tk（应对响应里没有下发新令牌的情况）。"""
+        session = client.session
+        cookie2 = _get_session_cookie(session, "cookie2")
+        if not cookie2:
+            return False
+        cookies = {"cookie2": cookie2}
+        refreshed = self._ensure_m_h5_tk_force(cookies)
+        updates = {k: v for k, v in refreshed.items() if k in _MTOP_TOKEN_KEYS and v}
+        if not updates.get("_m_h5_tk"):
+            return False
+        for key, value in updates.items():
+            _set_session_cookie(session, key, value)
+        self._persist_updates(updates)
+        return bool(updates.get("_m_h5_tk"))
+
+    def _ensure_m_h5_tk_force(self, cookies: dict[str, str]) -> dict[str, str]:
+        forced = dict(cookies)
+        forced.pop("_m_h5_tk", None)
+        # _ensure_m_h5_tk 在缺少 _m_h5_tk 时才会请求；这里传入不含令牌的副本强制刷新。
+        result = self._ensure_m_h5_tk(forced)
+        return result
+
+    def _install_cookie_hooks(self, client: Any) -> None:
+        if getattr(client, "_xianyu_mcp_cookie_hooks", False):
+            return
+        client._xianyu_mcp_cookie_hooks = True
+        tools = self
+
+        session = client.session
+        original_request = session.request
+
+        def request_with_cookie_capture(method, url, **kwargs):
+            response = original_request(method, url, **kwargs)
+            try:
+                tools._absorb_response_cookies(client, response)
+            except Exception:
+                pass
+            return response
+
+        session.request = request_with_cookie_capture
+
+        original_post_json = client.post_json
+
+        def post_json_with_token_retry(url, params, data_val, headers=None, verify=None):
+            used_token = _get_session_cookie(session, "_m_h5_tk")
+            response = original_post_json(url, params, data_val, headers=headers, verify=verify)
+            if getattr(client, "_xianyu_mcp_retrying", False):
+                return response
+            if not is_token_expired_ret(_response_ret(response)):
+                return response
+
+            client._xianyu_mcp_retrying = True
+            try:
+                # 过期响应通常会通过 Set-Cookie 下发新令牌（已由 request 钩子合并）。
+                new_token = _get_session_cookie(session, "_m_h5_tk")
+                if not new_token or new_token == used_token:
+                    # 响应未带新令牌时，主动用 cookie2 重新领取。
+                    tools._bootstrap_mtop_token(client)
+                    new_token = _get_session_cookie(session, "_m_h5_tk")
+                if not new_token:
+                    return response
+                if isinstance(params, dict):
+                    params["t"] = str(int(time.time() * 1000))
+                return original_post_json(url, params, data_val, headers=headers, verify=verify)
+            finally:
+                client._xianyu_mcp_retrying = False
+
+        client.post_json = post_json_with_token_retry
 
     def _get_auth_api(self):
         self._ensure_rest_apis()

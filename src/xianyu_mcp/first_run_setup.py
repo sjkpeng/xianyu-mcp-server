@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 from loguru import logger
 
+from .cookie_store import resolve_env_path, write_env_cookie
 from .qr_login.manager import QRLoginManager
 
 
@@ -42,23 +43,7 @@ def _dump_json(data: Any) -> str:
 
 
 def _write_env_cookie(env_path: Path, cookie_str: str) -> None:
-    lines: list[str] = []
-    if env_path.exists():
-        lines = env_path.read_text(encoding="utf-8").splitlines()
-
-    value = f'XIANYU_COOKIE="{cookie_str}"'
-    out_lines: list[str] = []
-    updated = False
-    for line in lines:
-        if line.startswith("XIANYU_COOKIE="):
-            out_lines.append(value)
-            updated = True
-        else:
-            out_lines.append(line)
-    if not updated:
-        out_lines.append(value)
-
-    env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    write_env_cookie(env_path, cookie_str)
 
 
 class FirstRunSetup:
@@ -258,12 +243,12 @@ class FirstRunSetup:
                 cookie_str = str(cookie_info.get("cookie") or "")
                 if self.auto_write_env() and cookie_str:
                     try:
-                        _write_env_cookie(self._repo_root / ".env", cookie_str)
+                        _write_env_cookie(resolve_env_path(self._repo_root), cookie_str)
                         self._set_state(env_written=True)
                         logger.info(
                             "first_run_setup env_written session_id={} env_path={} cookie_len={} has_m_h5_tk={}",
                             session_id,
-                            str(self._repo_root / ".env"),
+                            str(resolve_env_path(self._repo_root)),
                             len(cookie_str),
                             "_m_h5_tk=" in cookie_str,
                         )

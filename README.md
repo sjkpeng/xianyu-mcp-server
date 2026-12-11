@@ -200,6 +200,32 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 优先级：配置了 `XIANYU_COOKIE` 时，`XIANYU_COOKIE_FILE` 会被忽略。
 
+#### `.env` 路径与登录态自动续期
+
+**`.env` 路径解析（`XIANYU_ENV_PATH`）**
+
+读取 Cookie、扫码登录写入（`qr_login_save_env` 未指定 `env_path` 时、首次配置模式自动写入）以及刷新后的凭证回写，统一使用同一个 `.env` 路径，按以下顺序确定：
+
+1. 环境变量 `XIANYU_ENV_PATH` 指定的文件（支持 `~`）；
+2. 仓库根目录下已存在的 `.env`（兼容旧行为）；
+3. `~/.xianyu/.env`（用户目录，适合 `uvx` 安装：缓存目录被清理也不会丢失凭证）。
+
+通过 `uvx` 使用时，建议显式设置 `XIANYU_ENV_PATH` 指向一个持久目录，例如：
+
+```json
+"env": {
+  "XIANYU_ENV_PATH": "/home/<user>/.xianyu/.env"
+}
+```
+
+服务在每次工具调用前都会重新读取该 `.env`；如果 `.env` 中的 `XIANYU_COOKIE` 发生了变化（例如被续期脚本更新），会同步更新进程内的值。若 MCP 客户端在进程环境中显式配置了非空的 `XIANYU_COOKIE`，则仍以该环境变量为准。
+
+**`_m_h5_tk` 自动刷新与 `.env` 回写**
+
+- 任何 mtop 接口（包括 `refresh_login`）收到服务端 `Set-Cookie` 下发的新 Cookie（如 `_m_h5_tk`、`_m_h5_tk_enc` 等）时，会合并到当前 Cookie，更新 `os.environ["XIANYU_COOKIE"]`，并原子写回上述 `.env`（保留其它配置行，文件权限 `0600`，日志只记录键名不记录值）。阿里返回的 `Partitioned` / `SameSite=None` 属性也能正确解析。
+- 当接口返回令牌过期或为空（`FAIL_SYS_TOKEN_EXOIRED`、`FAIL_SYS_TOKEN_EXPIRED`、`FAIL_SYS_TOKEN_EMPTY`、`令牌过期`、`令牌为空`）时，会使用服务端下发的新 `_m_h5_tk`；若响应未下发新令牌，则用 `cookie2` 重新领取，然后自动重试原请求一次。因此 `.env` 中保存的 `_m_h5_tk` 已过期、但 `cookie2` 仍有效时，通常无需重新扫码。
+- 如果 `cookie2` 本身也已失效，仍需通过 `qr_login_*` 重新扫码登录。
+
 #### 扫码登录（首次配置）
 
 如果你暂时没有 Cookie：
